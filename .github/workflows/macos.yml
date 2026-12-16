@@ -1,0 +1,259 @@
+name: macOS build
+
+# Builds the original ShareX codebase (upstream cross-platform branch: Avalonia UI + ShareX.Platform.MacOS) natively for
+# macOS, packages ShareX.app as a zip and a disk image, verifies the bundle, starts it headless and uploads both files.
+# Triggered by hand or by pushing a version tag such as v22.5.0.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+env:
+  # The ShareX fork of Avalonia (Wayland, the fixes ShareX needs). Directory.Packages.props names the package version; this is
+  # the commit of ShareX/Avalonia those packages are built from. Change both together. NuGet.config restores them from
+  # ../Avalonia/artifacts/nuget, which the avalonia-packages job below fills, so nothing has to be published anywhere.
+  AVALONIA_FORK_REF: 44a2cafd2b033bcecf4446307cb3c409949adfad
+
+jobs:
+  # Avalonia's macOS native library has to be built on a Mac, so the fork's packages are made in two steps. Both are cached by
+  # the fork's commit, so after the first run this costs a minute or two.
+  avalonia-native:
+    name: Avalonia native library (macOS)
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+    steps:
+      - name: Cached native library
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: avalonia-native
+          key: avalonia-native-${{ env.AVALONIA_FORK_REF }}
+
+      - name: Checkout ShareX/Avalonia
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ShareX/Avalonia
+          ref: ${{ env.AVALONIA_FORK_REF }}
+          submodules: recursive
+          path: Avalonia
+
+      - name: Setup .NET
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+          global-json-file: Avalonia/global.json
+
+      - name: Build the AvaloniaNative library
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: Avalonia
+        run: |
+          ./build.sh --target CompileNative --configuration Release
+          mkdir -p "$GITHUB_WORKSPACE/avalonia-native"
+          cp artifacts/native/Release/libAvalonia.Native.OSX.dylib "$GITHUB_WORKSPACE/avalonia-native/"
+
+      - name: Upload the native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: avalonia-native
+          path: avalonia-native/libAvalonia.Native.OSX.dylib
+          if-no-files-found: error
+
+  avalonia-packages:
+    name: Avalonia packages
+    needs: avalonia-native
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Read the package version
+        id: version
+        run: |
+          version=$(sed -n 's:.*<PackageVersion Include="Avalonia" Version="\([^"]*\)".*:\1:p' Directory.Packages.props | head -1)
+          [ -n "$version" ] || { echo "No Avalonia version in Directory.Packages.props" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cached packages
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: avalonia-nuget
+          # v2: the first packages were built without the macOS library and must not be reused.
+          key: avalonia-nuget-v2-${{ env.AVALONIA_FORK_REF }}-${{ steps.version.outputs.version }}
+
+      - name: Checkout ShareX/Avalonia
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ShareX/Avalonia
+          ref: ${{ env.AVALONIA_FORK_REF }}
+          submodules: recursive
+          path: Avalonia
+
+      - name: Setup .NET
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+          global-json-file: Avalonia/global.json
+
+      - name: Download the native library
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: avalonia-native
+          path: Avalonia/artifacts/native/Release
+
+      - name: Pack the desktop packages
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: Avalonia
+        run: |
+          # The fork's Compile target depends on Clean, which empties artifacts/ and with it the native library downloaded above.
+          # The native library was built in another job, so Clean has to be skipped here; a fresh checkout has nothing to clean.
+          ./build.sh \
+            --target CreateNugetPackages \
+            --skip Clean \
+            --configuration Release \
+            --pack-desktop-only \
+            --skip-tests \
+            --force-nuget-version "${{ steps.version.outputs.version }}"
+          mkdir -p "$GITHUB_WORKSPACE/avalonia-nuget"
+          cp artifacts/nuget/*.nupkg "$GITHUB_WORKSPACE/avalonia-nuget/"
+
+      - name: Check the macOS library is in the Avalonia.Native package
+        run: |
+          unzip -l avalonia-nuget/Avalonia.Native.*.nupkg | grep -q "runtimes/osx/native/libAvaloniaNative.dylib" || {
+            echo "Avalonia.Native has no runtimes/osx/native/libAvaloniaNative.dylib; the macOS app would not start." >&2
+            exit 1
+          }
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: avalonia-nuget
+          path: avalonia-nuget/*.nupkg
+          if-no-files-found: error
+
+  macos-app:
+    needs: avalonia-packages
+    name: macOS app (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      HAS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE != '' }}
+      # How long to wait for Apple's verdict on the notarization submission. The review of a new
+      # Developer ID team's first submissions can take hours, and the wait costs nothing: the job
+      # is idle either way, and without the verdict the build ships signed but unstapled, which
+      # Gatekeeper rejects. If the review still has not finished, the build is still published.
+      MACOS_NOTARY_TIMEOUT: 14400
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-15-intel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Avalonia packages
+        uses: ./.github/actions/avalonia-packages
+
+      - name: Read version
+        shell: bash
+        run: echo "SHAREX_VERSION=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props | head -1)" >> "$GITHUB_ENV"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+
+      # A release build is signed with Developer ID and notarized when the repository has these secrets: MACOS_CERTIFICATE (the
+      # Developer ID Application .p12, base64), MACOS_CERTIFICATE_PASSWORD, MACOS_SIGN_IDENTITY, and MACOS_NOTARY_KEY (an App
+      # Store Connect API key .p8, base64), MACOS_NOTARY_KEY_ID, MACOS_NOTARY_ISSUER. Without them the bundle is signed ad hoc.
+      - name: Import signing certificate
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        if: env.HAS_SIGNING_CERTIFICATE == 'true'
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/certificate.p12"
+          echo "MACOS_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
+          if [ -n "$MACOS_NOTARY_KEY" ]; then
+            echo "$MACOS_NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+            { echo "MACOS_NOTARY_KEY=$RUNNER_TEMP/notary.p8"; echo "MACOS_NOTARY_KEY_ID=$MACOS_NOTARY_KEY_ID"; echo "MACOS_NOTARY_ISSUER=$MACOS_NOTARY_ISSUER"; } >> "$GITHUB_ENV"
+          fi
+
+      - name: Package ShareX.app
+        run: |
+          Scripts/package-macos.sh ${{ matrix.arch }} "$RUNNER_TEMP/package"
+          ditto -x -k "$RUNNER_TEMP"/package/ShareX-*-macos-${{ matrix.arch }}.zip "$RUNNER_TEMP/app"
+          plutil -lint "$RUNNER_TEMP/app/ShareX.app/Contents/Info.plist"
+          bundle_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$RUNNER_TEMP/app/ShareX.app/Contents/Info.plist")
+          [ "$bundle_version" = "$SHAREX_VERSION" ] || { echo "CFBundleShortVersionString is '$bundle_version', expected '$SHAREX_VERSION'" >&2; exit 1; }
+          codesign --verify --strict --deep "$RUNNER_TEMP/app/ShareX.app"
+          hdiutil verify "$RUNNER_TEMP"/package/ShareX-*-macos-${{ matrix.arch }}.dmg
+          ls -lh "$RUNNER_TEMP"/package/
+          # Gatekeeper accepts the app only once Apple has notarized it, which can still be pending for a new Developer ID team.
+          if xcrun stapler validate -q "$RUNNER_TEMP/app/ShareX.app" 2>/dev/null; then spctl --assess --type execute --verbose "$RUNNER_TEMP/app/ShareX.app"; fi
+
+      # Starts the bundle with a clean home (welcome screen off, as for a returning user), waits for startup and closes it with
+      # SIGTERM, which must save the settings. Nothing is captured or uploaded.
+      - name: Launch ShareX.app
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME/Documents/ShareX"
+          echo '{ "ShowStartScreen": false }' > "$HOME/Documents/ShareX/ApplicationConfig.json"
+          "$RUNNER_TEMP/app/ShareX.app/Contents/MacOS/ShareX" -silent & pid=$!
+          log="$HOME/Documents/ShareX/Logs"
+          for i in $(seq 1 90); do
+            grep -qs "Startup time" "$log"/ShareX-Log-*.txt && break
+            sleep 1
+          done
+          kill -TERM "$pid"
+          wait "$pid" || true
+          cat "$log"/ShareX-Log-*.txt
+          grep -q "Startup time" "$log"/ShareX-Log-*.txt
+          grep -q "ShareX closed" "$log"/ShareX-Log-*.txt
+          ! grep -q "Unhandled exception" "$log"/ShareX-Log-*.txt
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShareX-${{ env.SHAREX_VERSION }}-macos-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/package/*.zip
+            ${{ runner.temp }}/package/*.dmg
+          if-no-files-found: error
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/signing.keychain-db" ] && security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/notary.p8"
