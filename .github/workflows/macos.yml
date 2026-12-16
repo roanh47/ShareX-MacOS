@@ -145,8 +145,9 @@ jobs:
 
   macos-app:
     needs: avalonia-packages
-    name: macOS app (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    name: macOS app (arm64)
+    # Apple Silicon only: the app is built and packaged for arm64 on GitHub's arm64 macOS runner.
+    runs-on: macos-latest
     timeout-minutes: 90
     env:
       HAS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE != '' }}
@@ -155,15 +156,8 @@ jobs:
       # is idle either way, and without the verdict the build ships signed but unstapled, which
       # Gatekeeper rejects. If the review still has not finished, the build is still published.
       MACOS_NOTARY_TIMEOUT: 14400
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-latest
-          - arch: x64
-            runner: macos-15-intel
+      # The only architecture this workflow builds.
+      ARCH: arm64
 
     steps:
       - name: Checkout
@@ -212,13 +206,13 @@ jobs:
 
       - name: Package ShareX.app
         run: |
-          Scripts/package-macos.sh ${{ matrix.arch }} "$RUNNER_TEMP/package"
-          ditto -x -k "$RUNNER_TEMP"/package/ShareX-*-macos-${{ matrix.arch }}.zip "$RUNNER_TEMP/app"
+          Scripts/package-macos.sh "$ARCH" "$RUNNER_TEMP/package"
+          ditto -x -k "$RUNNER_TEMP"/package/ShareX-*-macos-"$ARCH".zip "$RUNNER_TEMP/app"
           plutil -lint "$RUNNER_TEMP/app/ShareX.app/Contents/Info.plist"
           bundle_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$RUNNER_TEMP/app/ShareX.app/Contents/Info.plist")
           [ "$bundle_version" = "$SHAREX_VERSION" ] || { echo "CFBundleShortVersionString is '$bundle_version', expected '$SHAREX_VERSION'" >&2; exit 1; }
           codesign --verify --strict --deep "$RUNNER_TEMP/app/ShareX.app"
-          hdiutil verify "$RUNNER_TEMP"/package/ShareX-*-macos-${{ matrix.arch }}.dmg
+          hdiutil verify "$RUNNER_TEMP"/package/ShareX-*-macos-"$ARCH".dmg
           ls -lh "$RUNNER_TEMP"/package/
           # Gatekeeper accepts the app only once Apple has notarized it, which can still be pending for a new Developer ID team.
           if xcrun stapler validate -q "$RUNNER_TEMP/app/ShareX.app" 2>/dev/null; then spctl --assess --type execute --verbose "$RUNNER_TEMP/app/ShareX.app"; fi
@@ -246,7 +240,7 @@ jobs:
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: ShareX-${{ env.SHAREX_VERSION }}-macos-${{ matrix.arch }}
+          name: ShareX-${{ env.SHAREX_VERSION }}-macos-${{ env.ARCH }}
           path: |
             ${{ runner.temp }}/package/*.zip
             ${{ runner.temp }}/package/*.dmg

@@ -7,15 +7,16 @@ and this section. Upstream's README, history, `LICENSE.txt` (GPL-3.0) and attrib
 
 - **Version:** 22.5.0 — upstream ShareX's current non-prerelease release ([`v22.5.0`](https://github.com/ShareX/ShareX/releases/tag/v22.5.0))
   and `<Version>` in `Directory.Build.props`. The same version goes into `CFBundleShortVersionString` / `CFBundleVersion`, the
-  artifact names (`ShareX-22.5.0-macos-<arch>`), the files (`ShareX-22.5.0-macos-<arch>.zip` / `.dmg`) and the git tag `v22.5.0`.
+  artifact names (`ShareX-22.5.0-macos-arm64`), the files (`ShareX-22.5.0-macos-arm64.zip` / `.dmg`) and the git tag `v22.5.0`.
 - **License:** GPL-3.0, see [`LICENSE.txt`](LICENSE.txt).
 
 ## Approach
 
 This is **not** a stub, a slimmed-down clone or a Wine wrapper. Upstream ShareX's `cross-platform` branch replaces WinForms/GDI+
 with an Avalonia UI and moves every operating-system call behind `ShareX.Platform`; it includes a full `ShareX.Platform.MacOS`
-implementation (AppKit, CoreGraphics, Carbon hot keys, Keychain, LaunchAgents, Finder Quick Actions, Vision OCR on Intel, FFmpeg
-`avfoundation` recording). This repository compiles that same original ShareX application natively for macOS through
+implementation (AppKit, CoreGraphics, Carbon hot keys, Keychain, LaunchAgents, Finder Quick Actions, Vision OCR, FFmpeg
+`avfoundation` recording). This repository compiles that same original ShareX application natively for **Apple Silicon (arm64)
+macOS** — arm64 is the only architecture this repository builds — through
 `Scripts/package-macos.sh`, which produces a self-contained .NET 11 `ShareX.app` (with icon, `Info.plist`, `.sxcu`/`.sxie`
 document types and "Open With" uploads), signs it ad hoc and builds a compressed `.dmg` with an Applications link. No
 functionality is stripped: all capture modes, region annotation tools, image/photo/pixel editors, image effects, screen and GIF
@@ -29,11 +30,11 @@ where macOS itself forbids an operation.
 
 1. Builds the `ShareX/Avalonia` fork's native macOS library and NuGet packages (upstream does not publish these to nuget.org;
    same steps as upstream `.github/workflows/platform.yml`).
-2. On `macos-latest` (arm64) and `macos-15-intel` (x64): runs `Scripts/package-macos.sh`, lints `Info.plist`, checks
-   `CFBundleShortVersionString` equals the upstream version, runs `codesign --verify --strict --deep`, `hdiutil verify`, starts
-   `ShareX.app` headless (`-silent`) against a clean home, and checks its log for `Startup time`, `ShareX closed` and no
-   `Unhandled exception`.
-3. Uploads the `.zip` (contains `ShareX.app`) and `.dmg` as artifacts `ShareX-22.5.0-macos-arm64` and `ShareX-22.5.0-macos-x64`.
+2. On `macos-latest` (Apple Silicon arm64 — the only architecture built): runs `Scripts/package-macos.sh arm64`, lints
+   `Info.plist`, checks `CFBundleShortVersionString` equals the upstream version, runs `codesign --verify --strict --deep`,
+   `hdiutil verify`, starts `ShareX.app` headless (`-silent`) against a clean home, and checks its log for `Startup time`,
+   `ShareX closed` and no `Unhandled exception`.
+3. Uploads the `.zip` (contains `ShareX.app`) and `.dmg` as the artifact `ShareX-22.5.0-macos-arm64`.
 
 ```sh
 gh workflow run macos.yml --ref macos       # or: git tag v22.5.0 && git push origin v22.5.0
@@ -42,8 +43,8 @@ gh run list --workflow macos.yml            # then: gh run download <run-id> -R 
 
 ## Installing and using on macOS
 
-1. Download `ShareX-22.5.0-macos-arm64.dmg` (Apple Silicon) or `ShareX-22.5.0-macos-x64.dmg` (Intel), or unzip
-   `ShareX-22.5.0-macos-<arch>.zip`.
+1. Download `ShareX-22.5.0-macos-arm64.dmg` (Apple Silicon / arm64; this is the only build), or unzip
+   `ShareX-22.5.0-macos-arm64.zip`.
 2. Open the `.dmg`, drag **ShareX** to **Applications**, eject the disk image.
 3. The build is **ad-hoc signed, not Developer ID signed/notarized** (no Apple signing secrets are configured here). macOS
    quarantines it on first launch: right-click `ShareX.app` > **Open** > **Open**, or run
@@ -85,8 +86,8 @@ cd ../Avalonia && git checkout 44a2cafd2b033bcecf4446307cb3c409949adfad
 ./build.sh --target CreateNugetPackages --skip Clean --configuration Release \
   --pack-desktop-only --skip-tests --force-nuget-version 12.2.1-sharex.1
 cd ../ShareX
-Scripts/package-macos.sh arm64        # or x64; outputs artifacts/ShareX-22.5.0-macos-<arch>.{zip,dmg}
-dotnet build ShareX.sln -c Release -p:Platform=ARM64   # plain build (x64 on Intel)
+Scripts/package-macos.sh arm64        # outputs artifacts/ShareX-22.5.0-macos-arm64.{zip,dmg}
+dotnet build ShareX.sln -c Release -p:Platform=ARM64   # plain build
 ```
 
 The GitHub Actions workflow automates these steps (and caches the Avalonia packages) and is the recommended way to produce
@@ -99,7 +100,7 @@ artifacts. Architecture/platform-service details and upstream real-Mac test proc
   workflow signs ad hoc (`codesign --force --deep --sign -`). Gatekeeper rejects downloaded copies until the user right-click
   opens the app or removes quarantine. Ad-hoc signatures change each build, so macOS may re-ask for permissions after updates.
   The workflow honours upstream's `MACOS_CERTIFICATE*` / `MACOS_NOTARY_*` secrets if they are added later.
-- **Verified by this CI:** the solution builds natively on macOS for arm64 and x64; `Info.plist` is valid and
+- **Verified by this CI:** the solution builds natively on macOS for arm64 (Apple Silicon); `Info.plist` is valid and
   `CFBundleShortVersionString` equals 22.5.0; `codesign --verify --strict --deep` passes; `hdiutil verify` passes; the app
   launches headless with a clean home, logs `Startup time` and `ShareX closed`, and logs no `Unhandled exception`; the zip
   contains `ShareX.app` and the dmg contains `ShareX.app` plus an Applications link.
@@ -110,8 +111,7 @@ artifacts. Architecture/platform-service details and upstream real-Mac test proc
   those interactive checks.
 - **macOS platform limits** (reported by `ShareX.Platform.MacOS`): hiding desktop icons, Explorer's "Send to" menu and changing
   other apps' windows are Windows-only (`NotSupported`); file-type associations only work from `ShareX.app`; scrolling capture
-  requires Accessibility and cannot drive another app's scroll bars directly; OCR uses PaddleOCR with Apple Vision on Intel Macs
-  where ONNX Runtime has no x64 build; FFmpeg `avfoundation` recording is video-only (no audio input source is exposed by this
+  requires Accessibility and cannot drive another app's scroll bars directly; OCR uses PaddleOCR; FFmpeg `avfoundation` recording is video-only (no audio input source is exposed by this
   branch's macOS service); some integrations use macOS equivalents (Finder Quick Actions, Keychain, LaunchAgent, Notification
   Center). UI chrome follows macOS/Avalonia conventions and is not pixel-identical to the WinForms Windows build.
 
